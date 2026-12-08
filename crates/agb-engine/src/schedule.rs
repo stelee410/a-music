@@ -47,6 +47,9 @@ pub struct NoteEvent {
     /// What the note sings (tracks with a singing voice).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lyric: Option<String>,
+    /// Bend, pressure, timbre and detuning of the note (applied by the renderer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression: Option<agb_score::NoteExpression>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -157,6 +160,7 @@ fn make_event(
     vel: f64,
     transpose: i32,
     lyric: Option<&str>,
+    expression: Option<&agb_score::NoteExpression>,
 ) -> Result<Option<NoteEvent>, AgbError> {
     // Written pitch → sounding pitch; a note transposed out of MIDI range is not played.
     let transpose = if track.follows_transpose() { transpose } else { 0 };
@@ -184,6 +188,7 @@ fn make_event(
         amp: vel * gain,
         params: c.params,
         lyric: lyric.map(str::to_string),
+        expression: expression.cloned(),
     }))
 }
 
@@ -285,6 +290,7 @@ pub fn schedule(p: &Project, from_tick: u64, to_tick: u64) -> Result<Schedule, A
                             n.velocity.unwrap_or(0.8),
                             p.transpose_at(n.tick),
                             n.lyric.as_deref(),
+                            n.expression.as_ref(),
                         )?);
                     }
                 }
@@ -318,20 +324,20 @@ pub fn schedule(p: &Project, from_tick: u64, to_tick: u64) -> Result<Schedule, A
                     if !emit || track.mute || layer.mute {
                         continue;
                     }
-                    let hits: Vec<(u8, u32, f64, Option<&str>)> = match &layer.notes {
+                    let hits: Vec<(u8, u32, f64, Option<&str>, Option<&agb_score::NoteExpression>)> = match &layer.notes {
                         Some(notes) if !notes.is_empty() => notes
                             .iter()
                             .filter(|n| n.step == local)
-                            .map(|n| (n.pitch.to_midi().unwrap_or(STEP_TRIGGER_PITCH), n.dur_steps, n.velocity, n.lyric.as_deref()))
+                            .map(|n| (n.pitch.to_midi().unwrap_or(STEP_TRIGGER_PITCH), n.dur_steps, n.velocity, n.lyric.as_deref(), n.expression.as_ref()))
                             .collect(),
                         _ => match &layer.steps {
                             Some(st) if st.get(local as usize) == Some(&1) => {
-                                vec![(STEP_TRIGGER_PITCH, 1, STEP_TRIGGER_VELOCITY, None)]
+                                vec![(STEP_TRIGGER_PITCH, 1, STEP_TRIGGER_VELOCITY, None, None)]
                             }
                             _ => vec![],
                         },
                     };
-                    for (pitch, dur, vel, lyric) in hits {
+                    for (pitch, dur, vel, lyric, expression) in hits {
                         out.events.extend(make_event(
                             track,
                             track_index,
@@ -346,6 +352,7 @@ pub fn schedule(p: &Project, from_tick: u64, to_tick: u64) -> Result<Schedule, A
                             vel,
                             p.transpose_at(tick),
                             lyric,
+                            expression,
                         )?);
                     }
                 }

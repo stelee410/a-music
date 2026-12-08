@@ -178,8 +178,9 @@ impl FmParams {
 /// One operator while a note sounds.
 #[derive(Clone, Debug, Default)]
 struct Op {
-    /// Turns per sample.
+    /// Turns per sample, and what it is without a pitch bend.
     dt: f64,
+    dt0: f64,
     phase: f64,
     /// Output level: for a carrier its loudness, for a modulator radians.
     level: f64,
@@ -233,11 +234,13 @@ pub struct FmVoice {
     velocity: Option<f32>,
     active: bool,
     counter: u32,
+    /// Pitch bend in semitones.
+    bend: f64,
 }
 
 impl FmVoice {
     pub fn new(p: FmParams, sample_rate: u32, _seed: u64) -> Self {
-        FmVoice { p, sr: sample_rate as f64, ops: Default::default(), amp: 0.0, feedback: 0.0, velocity: None, active: false, counter: 0 }
+        FmVoice { p, sr: sample_rate as f64, ops: Default::default(), amp: 0.0, feedback: 0.0, velocity: None, active: false, counter: 0, bend: 0.0 }
     }
 
     fn heard(&self) -> f64 {
@@ -262,6 +265,7 @@ impl Voice for FmVoice {
             let attack = self.p.op(k, ATTACK) * self.sr / 1000.0;
             self.ops[k] = Op {
                 dt: hz / self.sr,
+                dt0: hz / self.sr,
                 phase: 0.0,
                 level,
                 stage: 1,
@@ -280,6 +284,9 @@ impl Voice for FmVoice {
         self.feedback = self.p.n.v[FEEDBACK_AT] * FEEDBACK;
         self.active = true;
         self.counter = 0;
+        if self.bend != 0.0 {
+            self.set_bend(self.bend);
+        }
     }
 
     fn note_off(&mut self, _pitch: u8, _tick: u64) {
@@ -364,6 +371,15 @@ impl Voice for FmVoice {
 
     fn set_velocity(&mut self, velocity: f32) {
         self.velocity = Some(velocity);
+    }
+
+    /// All operators move together, so the ratios between them (the timbre) stay.
+    fn set_bend(&mut self, semitones: f64) {
+        self.bend = semitones;
+        let ratio = exp2(semitones / 12.0);
+        for o in self.ops.iter_mut() {
+            o.dt = o.dt0 * ratio;
+        }
     }
 }
 

@@ -141,6 +141,9 @@ pub struct ClipNote {
     /// `+` for the next syllable of the word before, `-` to carry the vowel on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lyric: Option<String>,
+    /// Bend, pressure, timbre and detuning of this note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression: Option<crate::model::NoteExpression>,
 }
 
 /// One score change stored in the timeline.

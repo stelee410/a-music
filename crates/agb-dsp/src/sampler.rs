@@ -272,11 +272,13 @@ pub struct SamplerVoice {
     /// Samples since the note began, and the current pitch ratio of the vibrato.
     age: u64,
     bend: f64,
+    /// The pitch ratio of the note's bend (FORMAT.md §7.4).
+    note_bend: f64,
 }
 
 impl SamplerVoice {
     pub fn new(p: SamplerParams, sample_rate: u32, seed: u64) -> Self {
-        SamplerVoice { p, sr: sample_rate as f64, layers: vec![], amp: 0.0, env: 0.0, attack_step: 1.0, release_step: 1.0, stage: 0, held_layers: false, seed, velocity: None, age: 0, bend: 1.0 }
+        SamplerVoice { p, sr: sample_rate as f64, layers: vec![], amp: 0.0, env: 0.0, attack_step: 1.0, release_step: 1.0, stage: 0, held_layers: false, seed, velocity: None, age: 0, bend: 1.0, note_bend: 1.0 }
     }
 }
 
@@ -409,7 +411,7 @@ impl Voice for SamplerVoice {
                     x *= left / 96.0;
                 }
                 s += x * l.gain;
-                l.pos += l.step * self.bend;
+                l.pos += l.step * self.bend * self.note_bend;
                 alive = true;
             }
             if !alive {
@@ -436,6 +438,10 @@ impl Voice for SamplerVoice {
 
     fn describe_params(&self) -> Vec<ParamMeta> {
         SamplerParams::describe()
+    }
+
+    fn set_bend(&mut self, semitones: f64) {
+        self.note_bend = exp2(semitones / 12.0);
     }
 }
 
@@ -489,6 +495,23 @@ mod tests {
         v.render(&mut b);
         assert!((47..=49).contains(&crossings(&b[..2500])));
         assert!(b[2500..].iter().all(|x| *x == 0.0));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn a_bend_repitches_the_sample() {
+        let d = std::env::temp_dir().join(format!("agb-sampler-test3-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let path = wav(&d, "c.wav", 9600, 480.0);
+        let p = params(json!([{ "path": path, "root": 60, "oneShot": true }]));
+        let mut v = SamplerVoice::new(p, 48000, 0);
+        v.note_on(60, 1.0, 0);
+        let mut b = vec![0.0f32; 4800];
+        v.render(&mut b[..2400]); // 0.05 s at 480 Hz: 24 cycles
+        v.set_bend(12.0);
+        v.render(&mut b[2400..]); // 0.05 s an octave up: 48 cycles
+        assert!((23..=25).contains(&crossings(&b[..2400])), "{}", crossings(&b[..2400]));
+        assert!((47..=49).contains(&crossings(&b[2400..])), "{}", crossings(&b[2400..]));
         std::fs::remove_dir_all(&d).ok();
     }
 

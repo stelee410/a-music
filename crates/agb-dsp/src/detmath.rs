@@ -63,6 +63,30 @@ pub fn exp2(x: f64) -> f64 {
     sum * f64::from_bits(bits)
 }
 
+/// `log2(x)` for finite `x > 0` (normal numbers), from the bits of `x` and a series: no libm.
+pub fn log2_d(x: f64) -> f64 {
+    if x.is_nan() || x <= 0.0 {
+        return f64::NAN;
+    }
+    let bits = x.to_bits();
+    let mut e = ((bits >> 52) & 0x7ff) as i64 - 1023;
+    let mut m = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | (1023u64 << 52)); // [1, 2)
+    if m > std::f64::consts::SQRT_2 {
+        m *= 0.5;
+        e += 1;
+    }
+    // ln m = 2·atanh(z), z = (m − 1)/(m + 1), |z| < 0.172: the series to z^21 is exact to 1e-17.
+    let z = (m - 1.0) / (m + 1.0);
+    let z2 = z * z;
+    let mut sum = 0.0;
+    let mut k = 21.0;
+    while k >= 1.0 {
+        sum = sum * z2 + 1.0 / k;
+        k -= 2.0;
+    }
+    e as f64 + 2.0 * z * sum / LN2
+}
+
 /// Decibels → linear amplitude.
 pub fn db_to_gain(db: f64) -> f64 {
     exp2(db / 20.0 * LOG2_10)
@@ -141,6 +165,19 @@ mod tests {
         }
         assert_eq!(exp2(0.0), 1.0);
         assert_eq!(exp2(3.0), 8.0);
+    }
+
+    #[test]
+    fn log2_accuracy() {
+        for i in 1..20_000 {
+            let x = i as f64 * 0.37e-3;
+            assert!((log2_d(x) - x.log2()).abs() < 1e-13, "x={x}");
+            let big = x * 1e9;
+            assert!((log2_d(big) - big.log2()).abs() < 1e-12, "x={big}");
+        }
+        assert_eq!(log2_d(1.0), 0.0);
+        assert_eq!(log2_d(8.0), 3.0);
+        assert!(log2_d(0.0).is_nan());
     }
 
     #[test]

@@ -690,12 +690,16 @@ v0.1 规定的类型和参数：
 | `core`（loop、clip、内置引擎、tempoMap） | ✓ | ✓ | ✓（`agb song play`，逐小节送出分轨） |
 | `automation` → `patch.*` 数值参数 | ✓ | ✓ | ✓ |
 | 移调、变速 | — | ✓（`--transpose`、`--bpm`） | ✓（播放中实时改，下一小节生效；显示当前的调） |
+| 无缝循环 | — | ✓ `agb song render --loop`：混音和每条分轨都正好是曲子的长度（没有尾巴，不能和大于 0 的 `--tail-ms` 一起用），首尾相接没有接缝。曲子先在内部循环播放至少一遍、至少 30 秒，输出的是再播的那一遍：越过结尾的声音（释放、跨过结尾的长音、延迟和混响的尾巴）出现在开头，不做淡入淡出。循环里 `chorus` 的扫动取整到每圈整数次。歌声轨和插件轨每一圈不完全相同，它们的分轨在最后 40 ms 做交叉淡化，并列在输出的 `loopCrossfaded` 里 | — |
 | `fallback` 降级链 | ✓ | ✓ | ✓ |
 | `automation` 其它 target | ✓ | 跳过并报告 | — |
-| `expression`、`controllers`、`modulation`、`macros` | ✓ | 跳过并报告 | — |
+| `expression`（音符的 `bend`、`pressure`、`timbre`，以及 `detuneCents`） | ✓ | ✓ `bend` 和 `detuneCents`：`synth.waveform`、`synth.subtractive`、`synth.moogish`、`synth.fm`、`synth.modal`、`sampler.multi`（每 64 个采样更新一次；曲线第一个点之前取第一个值，最后一个点之后取最后一个值）。鼓、插件和歌声没有可弯的音高，跳过并报告。`pressure`、`timbre` 本身不发声，只作为 `modulation` 的来源；没有音色用到时报告。`releaseVelocity` 跳过并报告 | 未验证 |
+| `controllers` | ✓ | ✓ `pitchBend`（半音）直接弯音，与音符自己的 `bend` 相加。其余（`modWheel` = cc 1、`expression` = cc 11、`sustain` = cc 64、`aftertouch`、任意 `cc`）只通过 `modulation` 起作用；没有被任何调制用到的 lane 报告为不起作用 | 未验证 |
+| `modulation` | ✓ | ✓ 来源：`velocity`、`keytrack`（距 C4 的八度数）、`pressure`（音符没有曲线时取整轨的 `aftertouch`）、`timbre`（音符没有曲线时取 cc 74）、`aftertouch`、`pitchBend`、`modWheel`、`expression`、`sustain`、`cc<编号>`。目标：所用内置引擎的任一数值参数，`参数值 + Σ amount × 来源`，夹在参数范围内；与同一参数的 `automation` 相加。`synth.waveform`、`synth.subtractive`、`synth.moogish` 在音符发声期间连续跟随；其余引擎在音符开始时读取一次（连续来源会报告这一点）。未知来源、非数值参数、插件和歌声音色：跳过并报告 | 未验证 |
+| `macros` | ✓ | 不渲染：宏只定义旋钮，文件里没有它的取值 | — |
 | `sampler`（`sampler.multi`） | ✓（含资产） | ✓ WAV 采样，按 `rootPitch` 重采样变调，单次播放与循环，按力度选层（`velRange`），`roundRobinGroup` 轮换，揉弦（`vibrato.rateHz` / `vibrato.depthCents` / `vibrato.delayMs`）；`pan`、循环交叉淡化、`chokeGroup` 尚未实现 | ✓ |
 | `wavetable` | ✓（含资产） | 无 `fallback` 时该轨不出声并报告 | — |
-| `fx` | ✓ | 音轨上的 `amp`（吉他音箱和箱体）和 `reverb` 已实现；其余类型和总线效果器跳过并报告 | — |
+| `fx` | ✓ | 音轨上 §9 的全部类型：`amp`、`reverb`、`eq`（低架 250 Hz、中频钟形、高架 4 kHz）、`filter`（12 dB/oct，与 `synth.subtractive` 的滤波器相同）、`delay`（`timeBeats` 按开始渲染时的速度换算，之后不随 tempoMap 变；`pingPong` 接受但无效果，引擎是单声道）、`chorus`、`drive`、`compressor`（峰值检测，硬拐点）。`delay`、`chorus`、`drive` 的 `mix`：0 只有干声，1 只有湿声。总线效果器、效果器参数的自动化跳过并报告 | 未验证 |
 | `plugin`（`plugin.vst3`） | ✓ | ✓ macOS：乐器插件和效果器插件，`params`、`.vstpreset`；没装时走 `fallback`。立体声输出合并为单声道；不打开插件自己的界面；插件参数的自动化尚未实现 | ✓（逐小节接续，不重启插件） |
 | `plugin`（`plugin.web`，网页乐器） | ✓ | 走 `fallback` 并报告（网页乐器只在网页播放器里） | 同左 |
 | `voice`（`voice.chimera`） | ✓（歌词可读性检查） | ✓ 英文（CMU 词典）、普通话拼音、韩文、俄文、国际音标；连唱、拖腔、颤音。声音来自 [CHIMERA](https://github.com/jamesondh/chimera-vocal-synth)（MIT）。句子不做整体规划，辅音落在拍点上而不是拍点之前 | ✓（逐小节接续；AI 乐手可以现场写词） |

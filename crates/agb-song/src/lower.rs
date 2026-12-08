@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 
 /// Features this build plays. Anything else in `requires` is a refusal;
 /// anything else that is merely used is skipped and reported.
-pub const PLAYER_FEATURES: &[&str] = &["core", "automation", "sampler", "fx", "plugin", "voice"];
+pub const PLAYER_FEATURES: &[&str] = &["core", "automation", "sampler", "fx", "plugin", "voice", "expression"];
 
 const MAX_CLIP_NOTES: usize = 200_000;
 /// Loop-only songs with no declared length play one polymeter cycle, capped.
@@ -157,6 +157,84 @@ fn pick(song: &Song, patch: &Patch, samples: &BTreeMap<String, String>, why: &mu
     None
 }
 
+/// The name the engine knows a controller or a modulation source by: `pitchBend`, `aftertouch`,
+/// `cc<number>` (the mod wheel is controller 1, expression 11, the sustain pedal 64).
+fn controller_name(name: Option<&str>, cc: Option<u8>) -> Option<String> {
+    match (name, cc) {
+        (Some("pitchBend"), _) => Some("pitchBend".into()),
+        (Some("aftertouch"), _) => Some("aftertouch".into()),
+        (Some("modWheel"), _) => Some("cc1".into()),
+        (Some("expression"), _) => Some("cc11".into()),
+        (Some("sustain"), _) => Some("cc64".into()),
+        (Some(n), _) => n.strip_prefix("cc").and_then(|d| d.parse::<u8>().ok()).filter(|d| *d < 128).map(|d| format!("cc{d}")),
+        (None, Some(n)) if n < 128 => Some(format!("cc{n}")),
+        _ => None,
+    }
+}
+
+/// A modulation source as the engine knows it, or `None` for one this build does not have.
+fn source_name(source: &str) -> Option<String> {
+    match source {
+        "velocity" | "keytrack" | "pressure" | "timbre" => Some(source.into()),
+        other => controller_name(Some(other), None),
+    }
+}
+
+/// Tallies of what could not be done with the expression of a track's notes.
+#[derive(Default)]
+struct ExpressionLeft {
+    release_velocity: usize,
+    bend: usize,
+    pressure: usize,
+    timbre: usize,
+}
+
+/// What the engine is given of a note's expression; what is left out is counted in `left`.
+fn note_expression(
+    expression: Option<&Expression>,
+    detune_cents: Option<f64>,
+    release_velocity: Option<f64>,
+    bends: bool,
+    sources: &[String],
+    left: &mut ExpressionLeft,
+) -> Option<score::NoteExpression> {
+    if release_velocity.is_some() {
+        left.release_velocity += 1;
+    }
+    let mut out = score::NoteExpression::default();
+    let detune = detune_cents.filter(|d| *d != 0.0 && d.is_finite());
+    let sorted = |points: &[Pt]| {
+        let mut v: Vec<Pt> = points.iter().copied().filter(|p| p.1.is_finite()).collect();
+        v.sort_by_key(|p| p.0);
+        v
+    };
+    if let Some(x) = expression {
+        if bends {
+            out.bend = sorted(&x.bend);
+        }
+        if !x.pressure.is_empty() {
+            if sources.iter().any(|s| s == "pressure") {
+                out.pressure = sorted(&x.pressure);
+            } else {
+                left.pressure += 1;
+            }
+        }
+        if !x.timbre.is_empty() {
+            if sources.iter().any(|s| s == "timbre") {
+                out.timbre = sorted(&x.timbre);
+            } else {
+                left.timbre += 1;
+            }
+        }
+    }
+    if bends {
+        out.detune_cents = detune.unwrap_or(0.0);
+    } else if detune.is_some() || expression.is_some_and(|x| !x.bend.is_empty()) {
+        left.bend += 1;
+    }
+    (out != score::NoteExpression::default()).then_some(out)
+}
+
 fn shifted(p: &Pitch, shift: i32) -> Option<u8> {
     let m = p.to_midi().ok()? as i32 + shift;
     (0..=127).contains(&m).then_some(m as u8)
@@ -256,17 +334,65 @@ pub fn lower(song: &Song, opts: &PlayOptions) -> Result<Lowered, AgbError> {
                 skip("FX", format!("{tp}.fx[{fi}]"), format!("effect {:?} not rendered (this player has {:?})", f.fx_type, agb_dsp::fx::FX_TYPES));
             }
         }
-        if !tr.controllers.is_empty() {
-            skip("CONTROLLERS", format!("{tp}.controllers"), format!("{} controller lane(s) not rendered", tr.controllers.len()));
+        // The modulation matrix of the patch that plays (the patch itself or one of its fallbacks).
+        let playing = {
+            let mut cands = vec![];
+            flatten(patch, &mut cands);
+            cands[cand]
+        };
+        let bends = agb_dsp::bends(&voice.engine);
+        let live = agb_dsp::modulates_live(&voice.engine);
+        let mut routes: Vec<score::ModRoute> = vec![];
+        for (mi, m) in playing.modulation.iter().enumerate() {
+            let mp = format!("patches.{}.modulation[{mi}]", tr.patch);
+            let Some(source) = source_name(&m.source) else {
+                skip("MODULATION", mp, format!("source {:?} not rendered (this player has velocity, keytrack, pressure, timbre, aftertouch, pitchBend, modWheel, expression, sustain and cc<number>)", m.source));
+                continue;
+            };
+            if !is_numeric_param(&voice.engine, &m.param) || matches!(voice.engine.as_str(), agb_dsp::plugin::ENGINE_ID | agb_dsp::voice::ENGINE_ID) {
+                skip("MODULATION", mp, format!("{:?} is not a numeric parameter of {} that this player can modulate", m.param, voice.engine));
+                continue;
+            }
+            if !m.amount.is_finite() {
+                continue;
+            }
+            if !live && source != "velocity" && source != "keytrack" {
+                skip("MODULATION", mp, format!("{} → {}: {} reads its parameters when a note starts, so the source is followed from note to note, not while a note sounds", m.source, m.param, voice.engine));
+            }
+            routes.push(score::ModRoute { source, param: m.param.clone(), amount: m.amount });
         }
-        if !patch.modulation.is_empty() {
-            skip("MODULATION", format!("patches.{}", tr.patch), "modulation matrix not rendered".into());
+        let sources: Vec<String> = routes.iter().map(|r| r.source.clone()).collect();
+        let mut lanes: Vec<score::ControllerLane> = vec![];
+        for (ci, c) in tr.controllers.iter().enumerate() {
+            let cp = format!("{tp}.controllers[{ci}]");
+            let Some(name) = controller_name(c.name.as_deref(), c.cc) else {
+                skip("CONTROLLERS", cp, format!("controller {:?} not rendered (this player has pitchBend, modWheel, expression, sustain, aftertouch and cc 0–127)", c.name.as_deref().unwrap_or("?")));
+                continue;
+            };
+            let used = match name.as_str() {
+                "pitchBend" => bends || sources.iter().any(|s| s == "pitchBend"),
+                // without a curve of its own a note takes its pressure from the aftertouch, its timbre from controller 74
+                "aftertouch" => sources.iter().any(|s| s == "aftertouch" || s == "pressure"),
+                "cc74" => sources.iter().any(|s| s == "cc74" || s == "timbre"),
+                other => sources.iter().any(|s| s == other),
+            };
+            if !used {
+                let why = if name == "pitchBend" { format!("{} has no pitch to bend", voice.engine) } else { format!("no modulation route of patch {:?} has it as its source", tr.patch) };
+                skip("CONTROLLERS", cp, format!("controller {name} has no effect: {why}"));
+                continue;
+            }
+            let mut points: Vec<Pt> = c.points.iter().copied().filter(|p| p.1.is_finite()).collect();
+            points.sort_by_key(|p| p.0);
+            match lanes.iter_mut().find(|l| l.controller == name) {
+                Some(_) => skip("CONTROLLERS", cp, format!("controller {name} has more than one lane: the first is played")),
+                None => lanes.push(score::ControllerLane { controller: name, points }),
+            }
         }
 
         // Transposition is applied by the engine at scheduling time, so it can change while playing.
         let shift = 0;
         let mut dropped = 0usize;
-        let mut expressive = 0usize;
+        let mut left = ExpressionLeft::default();
 
         let mut t = score::Track::new(tr.id.clone());
         t.engine_id = voice.engine.clone();
@@ -276,13 +402,13 @@ pub fn lower(song: &Song, opts: &PlayOptions) -> Result<Lowered, AgbError> {
         t.mute = tr.mute;
         t.transposable = Some(tr.transposable.unwrap_or(!voice.engine.starts_with("drum.")));
         t.fx = chain;
+        t.modulation = routes;
+        t.controllers = lanes;
 
         for l in &tr.loops {
             let mut notes: Vec<score::Note> = vec![];
             for n in &l.notes {
-                if n.expression.is_some() || n.detune_cents.is_some() || n.release_velocity.is_some() {
-                    expressive += 1;
-                }
+                let expression = note_expression(n.expression.as_ref(), n.detune_cents, n.release_velocity, bends, &sources, &mut left);
                 match shifted(&n.pitch, shift) {
                     Some(m) => notes.push(score::Note {
                         step: n.step,
@@ -290,6 +416,7 @@ pub fn lower(song: &Song, opts: &PlayOptions) -> Result<Lowered, AgbError> {
                         dur_steps: n.dur_steps,
                         velocity: n.velocity,
                         lyric: n.lyric.clone(),
+                        expression,
                     }),
                     None => dropped += 1,
                 }
@@ -298,7 +425,7 @@ pub fn lower(song: &Song, opts: &PlayOptions) -> Result<Lowered, AgbError> {
                 for (i, on) in l.steps.iter().flatten().enumerate() {
                     if *on == 1 {
                         match shifted(&Pitch::Midi(36), shift) {
-                            Some(m) => notes.push(score::Note { step: i as u32, pitch: Pitch::Midi(m), dur_steps: 1, velocity: 0.8, lyric: None }),
+                            Some(m) => notes.push(score::Note { step: i as u32, pitch: Pitch::Midi(m), dur_steps: 1, velocity: 0.8, lyric: None, expression: None }),
                             None => dropped += 1,
                         }
                     }
@@ -358,9 +485,10 @@ pub fn lower(song: &Song, opts: &PlayOptions) -> Result<Lowered, AgbError> {
                     if c.length_ticks.is_some_and(|len| n.tick >= len) {
                         continue;
                     }
-                    if rep == 0 && (n.expression.is_some() || n.detune_cents.is_some() || n.release_velocity.is_some()) {
-                        expressive += 1;
-                    }
+                    // what is left out is counted once, not once per repeat
+                    let mut again = ExpressionLeft::default();
+                    let expression =
+                        note_expression(n.expression.as_ref(), n.detune_cents, n.release_velocity, bends, &sources, if rep == 0 { &mut left } else { &mut again });
                     match shifted(&n.pitch, shift) {
                         Some(m) => {
                             end = end.max(base + n.tick + n.dur_ticks);
@@ -370,6 +498,7 @@ pub fn lower(song: &Song, opts: &PlayOptions) -> Result<Lowered, AgbError> {
                                 dur_ticks: n.dur_ticks,
                                 velocity: Some(n.velocity),
                                 lyric: n.lyric.clone(),
+                                expression,
                             });
                         }
                         None => dropped += 1,
@@ -419,8 +548,16 @@ pub fn lower(song: &Song, opts: &PlayOptions) -> Result<Lowered, AgbError> {
         if dropped > 0 {
             skip("PITCH_RANGE", tp.clone(), format!("{dropped} note(s) left MIDI range 0..=127 after transposing by {shift}"));
         }
-        if expressive > 0 {
-            skip("EXPRESSION", tp, format!("{expressive} note(s) carry expression / detune / release velocity that is not rendered"));
+        if left.bend > 0 {
+            skip("EXPRESSION", tp.clone(), format!("{} note(s) carry a bend or detune that is not rendered: {} has no pitch to bend", left.bend, voice.engine));
+        }
+        for (n, what) in [(left.pressure, "pressure"), (left.timbre, "timbre")] {
+            if n > 0 {
+                skip("EXPRESSION", tp.clone(), format!("{n} note(s) carry a {what} curve that has no effect: no modulation route of patch {:?} has {what} as its source", tr.patch));
+            }
+        }
+        if left.release_velocity > 0 {
+            skip("EXPRESSION", tp, format!("{} note(s) carry a release velocity that is not rendered", left.release_velocity));
         }
     }
 

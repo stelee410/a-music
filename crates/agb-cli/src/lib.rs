@@ -880,6 +880,9 @@ pub struct SongRenderArgs {
     pub stems: bool,
     pub tail_ms: Option<u32>,
     pub format: SampleFormat,
+    /// Render a seamless loop: exactly the window long, what rings past the end is heard at the
+    /// start (see `agb_render::render_loop`). Cannot be combined with a tail.
+    pub looped: bool,
 }
 
 /// Render a song file. Transposition and tempo are applied at play time: the
@@ -894,15 +897,22 @@ pub fn song_render(path: &Path, a: &SongRenderArgs) -> CmdResult {
     let samples = sample_files(&pkg, &song, &sample_scratch()).map_err(|e| fail(AgbError::io(e)))?;
     let opts = agb_song::PlayOptions { transpose: a.transpose, bpm: a.bpm, samples };
     let l = agb_song::lower(&song, &opts).map_err(fail)?;
+    if a.looped && a.tail_ms.is_some_and(|t| t > 0) {
+        return Err(fail(AgbError::new(agb_protocol::ErrorCode::SchemaViolation, "--loop renders no tail: leave --tail-ms out (or give 0)")));
+    }
     let req = RenderRequest {
         from_tick: a.from_tick.unwrap_or(0),
         to_tick: a.to_tick.unwrap_or(l.length_ticks),
-        tail_ms: a.tail_ms.unwrap_or(2000),
+        tail_ms: if a.looped { 0 } else { a.tail_ms.unwrap_or(2000) },
         seed: a.seed.unwrap_or(song.seed),
         stems: a.stems,
         format: a.format,
     };
-    let mut v = render_to_dir(&l.project, &req, &a.out_dir, "mix.wav").map_err(fail)?;
+    let mut v = if a.looped {
+        agb_render::render_loop_to_dir(&l.project, &req, &a.out_dir, "mix.wav").map_err(fail)?
+    } else {
+        render_to_dir(&l.project, &req, &a.out_dir, "mix.wav").map_err(fail)?
+    };
     v["op"] = json!("song.render");
     v["ok"] = json!(true);
     v["title"] = json!(song.meta.title);

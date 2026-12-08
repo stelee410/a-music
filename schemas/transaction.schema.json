@@ -23,6 +23,17 @@
           "minimum": 0,
           "type": "integer"
         },
+        "expression": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NoteExpression"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Bend, pressure, timbre and detuning of this note."
+        },
         "lyric": {
           "description": "What this note sings, on a track with a singing voice (`voice.chimera`): a word or syllable,\n`+` for the next syllable of the word before, `-` to carry the vowel on.",
           "type": [
@@ -87,6 +98,17 @@
           "minimum": 0,
           "type": "integer"
         },
+        "expression": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NoteExpression"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Bend, pressure, timbre and detuning of this note."
+        },
         "lyric": {
           "description": "What this note sings, on a track with a singing voice (`voice.chimera`): a word or syllable,\n`+` for the next syllable of the word before, `-` to carry the vowel on.",
           "type": [
@@ -112,6 +134,78 @@
         "step",
         "pitch"
       ],
+      "type": "object"
+    },
+    "NoteExpression": {
+      "additionalProperties": false,
+      "description": "What one note does while it sounds (FORMAT.md §7.4). The ticks of the curves count from the\nstart of the note.",
+      "properties": {
+        "bend": {
+          "description": "Semitones.",
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "format": "double",
+                "type": "number"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "detuneCents": {
+          "description": "A fixed detuning of the note, in cents.",
+          "format": "double",
+          "type": "number"
+        },
+        "pressure": {
+          "description": "0…1",
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "format": "double",
+                "type": "number"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "timbre": {
+          "description": "0…1",
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "format": "double",
+                "type": "number"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
+        }
+      },
       "type": "object"
     },
     "Op": {

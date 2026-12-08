@@ -163,6 +163,9 @@ pub struct WaveformVoice {
     stage: Stage,
     env: f64,
     release_step: f64,
+    /// Pitch bend in semitones, and the amplitude `note_on` was given.
+    bend: f64,
+    amp_in: f64,
 }
 
 /// PolyBLEP residual for a discontinuity at phase 0.
@@ -192,6 +195,8 @@ impl WaveformVoice {
             stage: Stage::Idle,
             env: 0.0,
             release_step: 0.0,
+            bend: 0.0,
+            amp_in: 0.0,
         }
     }
 
@@ -279,7 +284,11 @@ impl Voice for WaveformVoice {
         self.pitch = pitch;
         let hz = midi_to_hz(pitch);
         self.dt = (hz / self.sample_rate).min(0.5);
+        if self.bend != 0.0 {
+            self.set_bend(self.bend);
+        }
         self.phase = 0.0;
+        self.amp_in = velocity as f64;
         self.amp = velocity as f64 * db_to_gain(self.params.gain_db);
         self.env = 0.0;
         self.stage = Stage::Attack;
@@ -333,6 +342,19 @@ impl Voice for WaveformVoice {
 
     fn describe_params(&self) -> Vec<ParamMeta> {
         describe_params()
+    }
+
+    fn set_bend(&mut self, semitones: f64) {
+        self.bend = semitones;
+        self.dt = (midi_to_hz(self.pitch) * crate::detmath::exp2(semitones / 12.0) / self.sample_rate).min(0.5);
+    }
+
+    fn set_mod_param(&mut self, path: &str, value: &ParamValue) -> Result<(), String> {
+        self.params.set(path, value)?;
+        if path == "gainDb" {
+            self.amp = self.amp_in * db_to_gain(self.params.gain_db);
+        }
+        Ok(())
     }
 }
 

@@ -143,6 +143,9 @@ pub struct SubVoice {
     pitch: u8,
     vel: f64,
     counter: u32,
+    /// Pitch bend in semitones, and the amplitude `note_on` was given.
+    bend: f64,
+    amp_in: f64,
 }
 
 impl SubVoice {
@@ -162,6 +165,8 @@ impl SubVoice {
             pitch: 60,
             vel: 0.0,
             counter: 0,
+            bend: 0.0,
+            amp_in: 0.0,
         }
     }
     fn ms(&self, i: usize) -> f64 {
@@ -169,7 +174,10 @@ impl SubVoice {
     }
     fn set_pitch(&mut self) {
         let v = &self.p.n.v;
-        let f1 = midi_to_hz(self.pitch);
+        let mut f1 = midi_to_hz(self.pitch);
+        if self.bend != 0.0 {
+            f1 *= exp2(self.bend / 12.0);
+        }
         let f2 = f1 * exp2((v[O2_SEMI] + v[O2_DET] / 100.0) / 12.0);
         self.o1.set_freq(f1, self.sr);
         self.o2.set_freq(f2, self.sr);
@@ -193,6 +201,7 @@ impl Voice for SubVoice {
         self.pitch = pitch;
         // `velocity` already includes layer/track gains; keep a 0..1 copy for filter velocity.
         self.vel = (velocity as f64).clamp(0.0, 1.0);
+        self.amp_in = velocity as f64;
         self.amp = velocity as f64 * db_to_gain(self.p.n.v[GAIN]);
         self.rng = Rng::new(self.seed);
         self.o1.phase = 0.0;
@@ -260,5 +269,16 @@ impl Voice for SubVoice {
     }
     fn describe_params(&self) -> Vec<ParamMeta> {
         SubParams::describe(self.p.ladder)
+    }
+    fn set_bend(&mut self, semitones: f64) {
+        self.bend = semitones;
+        self.set_pitch();
+    }
+    fn set_mod_param(&mut self, path: &str, value: &ParamValue) -> Result<(), String> {
+        self.set_param(path, value)?;
+        if path == "gainDb" {
+            self.amp = self.amp_in * db_to_gain(self.p.n.v[GAIN]);
+        }
+        Ok(())
     }
 }

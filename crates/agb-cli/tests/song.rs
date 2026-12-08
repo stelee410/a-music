@@ -19,6 +19,7 @@ fn args(out_dir: PathBuf) -> SongRenderArgs {
         stems: true,
         tail_ms: Some(500),
         format: agb_protocol::SampleFormat::Pcm16,
+        looped: false,
     }
 }
 
@@ -599,6 +600,7 @@ fn export_reproduces_the_performance() {
             stems: false,
             tail_ms: None,
             format: agb_protocol::SampleFormat::Pcm16,
+            looped: false,
         },
     )
     .unwrap();
@@ -960,4 +962,278 @@ fn an_agbw_carries_the_lyrics() {
     let texts: Vec<&str> = timeline["lyrics"].as_array().unwrap().iter().map(|l| l["text"].as_str().unwrap()).collect();
     assert_eq!(texts.len(), 2, "{texts:?}");
     assert_eq!(texts, ["I am here now", "ask me anything 我在"]);
+}
+
+// ---------------------------------------------------------------- track effects, expression, loops
+
+/// A one-track song at 120 bpm (a beat is 24000 samples): a patch, its notes, and what else the track has.
+fn one_track(patch: Value, notes: Value, more: Value, length: u64) -> Value {
+    let mut track = json!({ "id": "t", "patch": "p", "clips": [{ "atTick": 0, "notes": notes }] });
+    for (k, v) in more.as_object().unwrap() {
+        track[k] = v.clone();
+    }
+    json!({
+        "format": "agbsong", "formatVersion": "0.1.0", "meta": { "title": "t" },
+        "time": { "bpm": 120, "ppqn": 960, "stepsPerQuarter": 4, "lengthTicks": length },
+        "master": { "gainDb": 0 },
+        "patches": { "p": patch },
+        "tracks": [track]
+    })
+}
+
+fn sine_patch() -> Value {
+    json!({ "engine": "synth.waveform", "params": { "osc.wave": "sine", "amp.attackMs": 1, "amp.decayMs": 0, "amp.sustain": 1, "amp.releaseMs": 5, "gainDb": -6 } })
+}
+
+/// Render a song value; the stem of track `t` and what was skipped.
+fn stem_of(song: &Value, a: SongRenderArgs) -> (Vec<i16>, Vec<String>, Value) {
+    let d = tempfile::tempdir().unwrap();
+    let dir = song_dir(d.path(), song);
+    let r = song_render(&dir, &SongRenderArgs { out_dir: d.path().join("r"), ..a }).unwrap();
+    assert_eq!(r["ok"], json!(true), "{r}");
+    (samples(&d.path().join("r/stems/t.wav")), codes(&r, "skipped"), r)
+}
+
+fn plain() -> SongRenderArgs {
+    SongRenderArgs { tail_ms: Some(0), ..args(PathBuf::new()) }
+}
+
+fn rms_of(s: &[i16]) -> f64 {
+    (s.iter().map(|x| (*x as f64).powi(2)).sum::<f64>() / s.len().max(1) as f64).sqrt()
+}
+
+/// How much of a sound is high up: the level of its sample-to-sample differences against its own.
+fn brightness(s: &[i16]) -> f64 {
+    let d: Vec<i16> = s.windows(2).map(|w| w[1].saturating_sub(w[0])).collect();
+    rms_of(&d) / rms_of(s)
+}
+
+fn rising(s: &[i16]) -> usize {
+    s.windows(2).filter(|w| w[0] <= 0 && w[1] > 0).count()
+}
+
+/// FORMAT.md §9: every effect type of the format is rendered on a track, none is reported as left out.
+#[test]
+fn track_effects_are_rendered() {
+    let blip = json!([{ "tick": 0, "pitch": "A3", "durTicks": 96, "velocity": 1.0 }]); // 50 ms
+    let with = |fx: Value, notes: &Value, patch: Value| stem_of(&one_track(patch, notes.clone(), json!({ "fx": fx }), 3840), plain());
+
+    // delay: half a beat at 120 bpm is 12000 samples; each echo is half the one before
+    let (dry, _, _) = with(json!([]), &blip, sine_patch());
+    let (wet, skipped, _) = with(json!([{ "type": "delay", "params": { "timeBeats": 0.5, "feedback": 0.5, "mix": 0.5, "pingPong": true } }]), &blip, sine_patch());
+    assert!(skipped.is_empty(), "{skipped:?}");
+    assert_eq!(peak(&dry[4800..]), 0, "the dry blip is over after 0.1 s");
+    let echo = |k: usize| rms_of(&wet[k * 12000..k * 12000 + 2400]);
+    assert!(echo(1) > 500.0 && (echo(1) / echo(0) - 1.0).abs() < 0.02, "{} {}", echo(0), echo(1));
+    assert!((echo(2) / echo(1) - 0.5).abs() < 0.02 && (echo(3) / echo(2) - 0.5).abs() < 0.02);
+    assert_eq!(peak(&wet[6000..9600]), 0, "nothing between the echoes");
+    // the delay follows the tempo the song is played at: at 90 bpm half a beat is 16000 samples
+    let (slow, _, _) =
+        stem_of(&one_track(sine_patch(), blip.clone(), json!({ "fx": [{ "type": "delay", "params": { "timeBeats": 0.5, "mix": 0.5 } }] }), 3840), SongRenderArgs { bpm: Some(90.0), ..plain() });
+    assert_eq!(peak(&slow[12000..14400]), 0);
+    assert!(rms_of(&slow[16000..18400]) > 500.0);
+
+    // the others, on a held saw: each changes the sound the way it should
+    let saw = json!({ "engine": "synth.waveform", "params": { "osc.wave": "saw", "amp.sustain": 1, "amp.decayMs": 0 } });
+    let held = json!([{ "tick": 0, "pitch": "C3", "durTicks": 3840, "velocity": 1.0 }]);
+    let run = |fx: Value| {
+        let (s, skipped, _) = with(json!([fx]), &held, saw.clone());
+        assert!(skipped.is_empty(), "{skipped:?}");
+        s[24000..72000].to_vec()
+    };
+    let dry = run(json!({ "type": "eq", "params": {} }));
+    assert!(brightness(&run(json!({ "type": "filter", "params": { "mode": "lp", "cutoffHz": 400 } }))) < brightness(&dry) * 0.3);
+    assert!(brightness(&run(json!({ "type": "filter", "params": { "mode": "hp", "cutoffHz": 3000 } }))) > brightness(&dry) * 2.0);
+    assert!(brightness(&run(json!({ "type": "eq", "params": { "highGainDb": -18 } }))) < brightness(&dry) * 0.5);
+    assert!(rms_of(&run(json!({ "type": "eq", "params": { "lowGainDb": 12, "midGainDb": 12, "midFreqHz": 500 } }))) > rms_of(&dry) * 2.0);
+    let squeezed = run(json!({ "type": "compressor", "params": { "thresholdDb": -30, "ratio": 10 } }));
+    assert!(rms_of(&squeezed) < rms_of(&dry) * 0.25, "{} {}", rms_of(&squeezed), rms_of(&dry));
+    // on a sine: drive adds overtones, a chorus makes its level come and go
+    let tone = |fx: Value| {
+        let (s, skipped, _) = with(json!([fx]), &held, sine_patch());
+        assert!(skipped.is_empty(), "{skipped:?}");
+        s[24000..72000].to_vec()
+    };
+    let pure = tone(json!({ "type": "eq", "params": {} }));
+    assert!(brightness(&tone(json!({ "type": "drive", "params": { "amount": 1.0, "tone": 1.0 } }))) > brightness(&pure) * 2.0);
+    let swirl = tone(json!({ "type": "chorus", "params": { "rateHz": 2.0, "depth": 1.0, "mix": 0.5 } }));
+    let levels = |s: &[i16]| {
+        let v: Vec<f64> = s.chunks(2400).map(rms_of).collect();
+        v.iter().cloned().fold(0f64, f64::max) / v.iter().cloned().fold(f64::MAX, f64::min)
+    };
+    assert!(levels(&pure) < 1.01 && levels(&swirl) > 1.3, "{} {}", levels(&pure), levels(&swirl));
+
+    // a type the format does not have is still reported, and the track plays without it
+    let (s, skipped, _) = with(json!([{ "type": "x-acme.shimmer" }]), &held, sine_patch());
+    assert_eq!(skipped, vec!["FX"]);
+    assert_eq!(s[24000..72000], pure[..]);
+}
+
+/// FORMAT.md §7.4 and §8.1: bends, controllers and the modulation matrix are rendered.
+#[test]
+fn expression_bends_and_modulates() {
+    let note = |more: Value| {
+        let mut n = json!({ "tick": 0, "pitch": "A3", "durTicks": 3840, "velocity": 1.0 });
+        for (k, v) in more.as_object().unwrap() {
+            n[k] = v.clone();
+        }
+        json!([n])
+    };
+    let cycles = |s: &[i16]| (rising(&s[4800..24000]) as f64 / 0.4, rising(&s[62400..91200]) as f64 / 0.6); // Hz early, Hz late
+    let semitones = |hz: f64| 12.0 * (hz / 220.0).log2();
+
+    // a note that glides up a fourth, on every pitched engine that has a steady tone to count
+    let glide = json!({ "expression": { "bend": [[0, 0], [960, 0], [1920, 5]] } });
+    for patch in [
+        sine_patch(),
+        json!({ "engine": "synth.subtractive", "params": { "osc.wave": "sine", "filter.cutoffHz": 6000, "filter.envAmount": 0, "amp.sustain": 1 } }),
+        json!({ "engine": "synth.moogish", "params": { "osc.wave": "sine", "filter.cutoffHz": 6000, "filter.envAmount": 0, "amp.sustain": 1 } }),
+        json!({ "engine": "synth.fm", "params": { "algorithm": "organ", "op2.level": 0, "op3.level": 0, "op4.level": 0 } }),
+        json!({ "engine": "synth.modal", "params": { "model": "fork" } }),
+    ] {
+        let (s, skipped, _) = stem_of(&one_track(patch.clone(), note(glide.clone()), json!({}), 3840), plain());
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let (early, late) = cycles(&s);
+        assert!(semitones(early).abs() < 0.25 && (semitones(late) - 5.0).abs() < 0.25, "{}: {early} Hz, then {late} Hz", patch["engine"]);
+    }
+    // a track's pitch bend and a note's detuning add to the note's own bend
+    let song = one_track(sine_patch(), note(json!({ "expression": { "bend": [[0, 2]] }, "detuneCents": 100 })), json!({ "controllers": [{ "name": "pitchBend", "points": [[0, 0], [1920, 0], [1921, -6]] }] }), 3840);
+    let (s, skipped, _) = stem_of(&song, plain());
+    let (early, late) = cycles(&s);
+    assert!(skipped.is_empty() && (semitones(early) - 3.0).abs() < 0.25 && (semitones(late) + 3.0).abs() < 0.25, "{skipped:?} {early} {late}");
+    // drums have no pitch to bend: reported, and the hit is the hit it was
+    let kit = json!({ "engine": "drum.analog808style" });
+    let hit = |more: Value| stem_of(&one_track(kit.clone(), json!([{ "tick": 0, "pitch": 36, "durTicks": 240, "expression": more }]), json!({}), 1920), plain());
+    let ((bent, skipped, _), (straight, none, _)) = (hit(json!({ "bend": [[0, 7]] })), hit(json!({})));
+    assert_eq!((skipped, none), (vec!["EXPRESSION".to_string()], vec![]));
+    assert_eq!(bent, straight);
+
+    // the matrix: pressure opens the filter while the note sounds
+    let dark = |modulation: Value| {
+        json!({ "engine": "synth.subtractive", "modulation": modulation,
+                "params": { "osc.wave": "saw", "filter.cutoffHz": 200, "filter.envAmount": 0, "filter.keyTrack": 0, "filter.velAmount": 0, "amp.sustain": 1 } })
+    };
+    let swell = json!({ "expression": { "pressure": [[0, 0], [3840, 1]] } });
+    let parts = |s: &[i16]| (brightness(&s[4800..19200]), brightness(&s[72000..91200]));
+    let (s, skipped, _) = stem_of(&one_track(dark(json!([{ "source": "pressure", "param": "filter.cutoffHz", "amount": 4000 }])), note(swell.clone()), json!({}), 3840), plain());
+    let (early, late) = parts(&s);
+    assert!(skipped.is_empty() && late > early * 1.5, "{skipped:?} {early} {late}");
+    // … and without a route the curve changes nothing, which is said
+    let (unrouted, skipped, _) = stem_of(&one_track(dark(json!([])), note(swell), json!({}), 3840), plain());
+    let (flat, _, _) = stem_of(&one_track(dark(json!([])), note(json!({})), json!({}), 3840), plain());
+    assert_eq!(skipped, vec!["EXPRESSION"]);
+    assert_eq!(unrouted, flat);
+    let (still, _) = parts(&flat);
+    assert!(early > still * 1.2 && late > still * 2.0, "{still} {early} {late}");
+    // a controller of the track through the matrix; amounts to one parameter add up
+    let wheel = json!({ "controllers": [{ "name": "modWheel", "points": [[0, 0], [3840, 1]] }, { "cc": 7, "points": [[0, 1]] }] });
+    let routes = json!([{ "source": "modWheel", "param": "filter.cutoffHz", "amount": 3000 }, { "source": "cc1", "param": "filter.cutoffHz", "amount": 1000 }, { "source": "lfo9", "param": "filter.cutoffHz", "amount": 1 }]);
+    let (s2, skipped, _) = stem_of(&one_track(dark(routes), note(json!({})), wheel, 3840), plain());
+    assert_eq!(skipped, vec!["MODULATION", "CONTROLLERS"], "an unknown source and a controller nothing listens to");
+    assert_eq!(s2, s, "the wheel does what the pressure did");
+    // velocity as a source
+    let by_touch = |velocity: f64| {
+        let n = json!([{ "tick": 0, "pitch": "A3", "durTicks": 3840, "velocity": velocity }]);
+        let (s, skipped, _) = stem_of(&one_track(dark(json!([{ "source": "velocity", "param": "filter.cutoffHz", "amount": 4000 }])), n, json!({}), 3840), plain());
+        assert!(skipped.is_empty());
+        parts(&s).1
+    };
+    assert!(by_touch(1.0) > by_touch(0.2) * 1.5);
+
+    // a file may now require the feature
+    let mut song = one_track(sine_patch(), note(glide), json!({}), 3840);
+    song["requires"] = json!(["core", "expression"]);
+    let d = tempfile::tempdir().unwrap();
+    assert_eq!(song_validate(&song_dir(d.path(), &song)).unwrap()["player"]["playable"], json!(true));
+}
+
+/// `agb song render --loop`: exactly the song's length, and its end runs into its start.
+#[test]
+fn a_loop_render_runs_its_end_into_its_start() {
+    // One bar of two beats (48000 samples). The pad starts late and is released 0.7 s long; the
+    // echoes and the room of the blip go on for seconds; one note is held over the bar line.
+    let song = |repeat: u64| {
+        let clip = |notes: Value| json!([{ "atTick": 0, "lengthTicks": 1920, "repeat": repeat, "notes": notes }]);
+        json!({
+            "format": "agbsong", "formatVersion": "0.1.0", "meta": { "title": "loop" },
+            "time": { "bpm": 120, "ppqn": 960, "stepsPerQuarter": 4, "lengthTicks": 1920 * repeat },
+            "master": { "gainDb": -6 },
+            "patches": {
+                "pad": { "engine": "synth.subtractive", "params": { "amp.releaseMs": 700, "amp.sustain": 0.8 } },
+                "blip": sine_patch()
+            },
+            "tracks": [
+                { "id": "t", "patch": "pad", "clips": clip(json!([{ "tick": 1200, "pitch": "A3", "durTicks": 600 }])) },
+                { "id": "echo", "patch": "blip", "clips": clip(json!([{ "tick": 960, "pitch": "E5", "durTicks": 120 }])),
+                  "fx": [{ "type": "delay", "params": { "timeBeats": 0.75, "feedback": 0.6, "mix": 0.4 } }, { "type": "reverb", "params": { "decaySec": 3.0, "mix": 0.5 } }] },
+                { "id": "held", "patch": "blip", "clips": clip(json!([{ "tick": 1680, "pitch": "C4", "durTicks": 720 }])) },
+                // sounding across the bar line through a chorus that sweeps 0.7 times a second: not a whole number of sweeps per bar
+                { "id": "swirl", "patch": "blip", "clips": clip(json!([{ "tick": 1200, "pitch": "G4", "durTicks": 1400 }])),
+                  "fx": [{ "type": "chorus", "params": { "rateHz": 0.7, "depth": 1.0 } }, { "type": "compressor", "params": {} }, { "type": "drive", "params": {} }] }
+            ]
+        })
+    };
+    let render = |song: &Value, a: SongRenderArgs| {
+        let d = tempfile::tempdir().unwrap();
+        let dir = song_dir(d.path(), song);
+        let r = song_render(&dir, &SongRenderArgs { out_dir: d.path().join("r"), ..a }).unwrap();
+        let read = |name: &str| samples(&d.path().join("r").join(name));
+        (r, [read("mix.wav"), read("stems/t.wav"), read("stems/echo.wav"), read("stems/held.wav"), read("stems/swirl.wav")])
+    };
+    let (r, straight) = render(&song(1), plain());
+    assert_eq!(r["totalSamples"], json!(48000));
+    let (r, looped) = render(&song(1), SongRenderArgs { looped: true, tail_ms: None, ..plain() });
+    assert_eq!((r["loop"].clone(), r["totalSamples"].clone(), r["loopCrossfaded"].clone()), (json!(true), json!(48000), json!([])));
+    for (a, b) in straight.iter().zip(&looped) {
+        assert_eq!((a.len(), b.len()), (48000, 48000), "the mix and every stem are exactly the song's length");
+    }
+    // What rang past the end is at the start: the straight render begins in silence, the loop does not.
+    for k in 1..5 {
+        assert_eq!(peak(&straight[k][..2400]), 0);
+        assert!(rms_of(&looped[k][..2400]) > 100.0, "stem {k}: {}", rms_of(&looped[k][..2400]));
+    }
+    // No step at the wrap: from the last sample to the first is no further than between neighbours inside.
+    for (k, s) in looped.iter().enumerate() {
+        let mut steps: Vec<i32> = s.windows(2).map(|w| (w[1] as i32 - w[0] as i32).abs()).collect();
+        steps.sort_unstable();
+        let wrap = (s[0] as i32 - s[s.len() - 1] as i32).abs();
+        assert!(wrap <= steps[steps.len() * 99 / 100].max(2), "buffer {k}: wrap {wrap}, inside 99 % under {}", steps[steps.len() * 99 / 100]);
+        let cut = (straight[k][0] as i32 - straight[k][47999] as i32).abs();
+        assert!(k != 3 || cut > wrap * 4, "the straight render of the held note does not loop ({cut} against {wrap})");
+    }
+    // It is the song as it sounds when it has been going round for a long time: the same bar
+    // written out 40 times and rendered straight settles into exactly the loop.
+    // (All but the chorus, which in a loop sweeps a whole number of times per round: here once.)
+    let (_, long) = render(&song(40), plain());
+    for k in 1..4 {
+        assert!(long[k][36 * 48000..37 * 48000] == looped[k][..], "stem {k} is the 37th bar of the long render");
+        assert!(long[k][..48000] != looped[k][..], "stem {k} is not its first bar");
+    }
+    assert!(long[4][36 * 48000..37 * 48000] != looped[4][..]);
+
+    // a tail and a loop do not go together
+    let d = tempfile::tempdir().unwrap();
+    let dir = song_dir(d.path(), &song(1));
+    assert!(song_render(&dir, &SongRenderArgs { looped: true, tail_ms: Some(500), ..args(d.path().join("r")) }).is_err());
+    let ok = song_render(&dir, &SongRenderArgs { looped: true, tail_ms: Some(0), stems: false, ..args(d.path().join("r0")) }).unwrap();
+    assert_eq!(ok["totalSamples"], json!(48000));
+}
+
+/// A sung track does not repeat itself exactly from round to round: its loop ends in a short
+/// crossfade, and says so.
+#[test]
+fn a_sung_loop_is_crossfaded() {
+    let song = sung_song("en", &[Some("la"), Some("la"), Some("day")]);
+    let d = tempfile::tempdir().unwrap();
+    let dir = song_dir(d.path(), &song);
+    let r = song_render(&dir, &SongRenderArgs { looped: true, tail_ms: None, ..args(d.path().join("r")) }).unwrap();
+    let ids: Vec<&str> = r["loopCrossfaded"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    assert_eq!(ids.len(), 1, "{r}");
+    let s = samples(&d.path().join("r/stems").join(format!("{}.wav", ids[0])));
+    assert_eq!(s.len() as u64, r["totalSamples"].as_u64().unwrap());
+    assert!(peak(&s) > 1000);
+    let mut steps: Vec<i32> = s.windows(2).map(|w| (w[1] as i32 - w[0] as i32).abs()).collect();
+    steps.sort_unstable();
+    let wrap = (s[0] as i32 - s[s.len() - 1] as i32).abs();
+    assert!(wrap <= steps[steps.len() - 1], "wrap {wrap}, the largest step inside {}", steps[steps.len() - 1]);
 }

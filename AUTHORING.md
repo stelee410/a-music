@@ -56,7 +56,7 @@ songs/
 | `sections` | 必须从第 1 小节到最后一小节连续覆盖全曲，不留空、不重叠 |
 | `performance` | 现场用的曲子必填，见 §5 |
 
-`requires` 只写 `core`（需要时加 `automation`）。播放器还没实现的特性（`fx`、`overlay`、`expression`、`wavetable`、`pan`）可以写，但只能列在 `uses` 里，而且曲子不能依赖它们才成立：去掉它们之后必须仍然是一首完整的音乐。`agb song validate` 的 `player.skipped` 会列出被跳过的部分，交付时应当为空，或在曲目说明里逐条解释。
+`requires` 只写 `core`（需要时加 `automation`）。播放器还没实现的特性（总线上的 `fx`、`overlay`、`wavetable`、`pan`；见 FORMAT.md §14）可以写，但只能列在 `uses` 里，而且曲子不能依赖它们才成立：去掉它们之后必须仍然是一首完整的音乐。`agb song validate` 的 `player.skipped` 会列出被跳过的部分，交付时应当为空，或在曲目说明里逐条解释。
 
 ## 4. 音乐内容
 

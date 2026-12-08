@@ -147,6 +147,8 @@ impl ModalParams {
 struct Mode {
     dt_a: f64,
     dt_b: f64,
+    /// `dt_a` and `dt_b` without a pitch bend.
+    dt0: (f64, f64),
     ph_a: f64,
     ph_b: f64,
     amp: f64,
@@ -168,6 +170,8 @@ pub struct ModalVoice {
     bp_a: f64,
     active: bool,
     counter: u32,
+    /// Pitch bend in semitones.
+    bend: f64,
 }
 
 impl ModalVoice {
@@ -186,6 +190,7 @@ impl ModalVoice {
             bp_a: 0.0,
             active: false,
             counter: 0,
+            bend: 0.0,
         }
     }
 }
@@ -214,6 +219,7 @@ impl Voice for ModalVoice {
                 Some(Mode {
                     dt_a: (f - bh) / self.sr,
                     dt_b: (f + bh) / self.sr,
+                    dt0: ((f - bh) / self.sr, (f + bh) / self.sr),
                     ph_a: 0.0,
                     ph_b: 0.25 * k as f64,
                     amp: a * tilt.min(1.6) * 0.5,
@@ -230,6 +236,9 @@ impl Voice for ModalVoice {
         self.rng = Rng::new(self.seed);
         self.active = true;
         self.counter = 0;
+        if self.bend != 0.0 {
+            self.set_bend(self.bend);
+        }
     }
 
     /// Struck bodies ring on; note-off is ignored.
@@ -291,6 +300,16 @@ impl Voice for ModalVoice {
 
     fn describe_params(&self) -> Vec<ParamMeta> {
         ModalParams::describe()
+    }
+
+    /// Every partial moves by the same interval (the beating between a pair widens with it).
+    fn set_bend(&mut self, semitones: f64) {
+        self.bend = semitones;
+        let ratio = crate::detmath::exp2(semitones / 12.0);
+        for m in self.modes.iter_mut() {
+            m.dt_a = (m.dt0.0 * ratio).min(0.49);
+            m.dt_b = (m.dt0.1 * ratio).min(0.49);
+        }
     }
 }
 

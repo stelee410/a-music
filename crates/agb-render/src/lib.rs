@@ -81,6 +81,12 @@ pub struct RenderInfo {
     pub master_gain_db: f64,
     pub steal_policy: StealPolicy,
     pub panic_active: bool,
+    /// Rendered as a loop ([`render_loop`]): the end runs into the start.
+    #[serde(rename = "loop", skip_serializing_if = "std::ops::Not::not")]
+    pub looped: bool,
+    /// Tracks of a loop whose last [`LOOP_CROSSFADE_MS`] are a crossfade (see [`render_loop`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub loop_crossfaded: Vec<String>,
 }
 
 #[derive(Serialize, Clone, Debug, Default)]
@@ -129,6 +135,105 @@ struct Slot {
     stem: usize,
     pitch: u8,
     start: u64,
+    /// Which time round the piece this note belongs to (0 unless rendering a loop).
+    pass: u64,
+    /// For a note that is bent or modulated while it sounds.
+    ctl: Option<SlotCtl>,
+}
+
+/// What the renderer needs to move a sounding note (FORMAT.md §7.4, §8.1).
+struct SlotCtl {
+    /// Index of the note in the schedule.
+    event: usize,
+    /// Per modulation route of the track: the parameter's value in the patch and its range.
+    bases: Vec<Option<(f64, f64, f64)>>,
+}
+
+/// Where a modulation route takes its value from.
+enum ModSource {
+    Velocity,
+    /// Octaves from middle C.
+    Keytrack,
+    /// The note's `pressure` curve; without one, the track's `aftertouch` lane.
+    Pressure(Option<usize>),
+    /// The note's `timbre` curve; without one, the track's `cc74` lane.
+    Timbre(Option<usize>),
+    /// A controller lane of the track.
+    Lane(usize),
+    /// A controller the track has no lane for: stays at 0.
+    Absent,
+}
+
+/// The controllers and the modulation matrix of one track.
+#[derive(Default)]
+struct TrackCtl<'a> {
+    /// The `pitchBend` lane, in semitones.
+    bend: Option<&'a [(u64, f64)]>,
+    lanes: Vec<&'a agb_score::ControllerLane>,
+    routes: Vec<(ModSource, &'a agb_score::ModRoute)>,
+}
+
+impl<'a> TrackCtl<'a> {
+    fn new(track: &'a agb_score::Track) -> Self {
+        let lanes: Vec<&agb_score::ControllerLane> = track.controllers.iter().filter(|l| !l.points.is_empty()).collect();
+        let lane = |name: &str| lanes.iter().position(|l| l.controller == name);
+        let routes = track
+            .modulation
+            .iter()
+            .map(|r| {
+                let source = match r.source.as_str() {
+                    "velocity" => ModSource::Velocity,
+                    "keytrack" => ModSource::Keytrack,
+                    "pressure" => ModSource::Pressure(lane("aftertouch")),
+                    "timbre" => ModSource::Timbre(lane("cc74")),
+                    other => lane(other).map_or(ModSource::Absent, ModSource::Lane),
+                };
+                (source, r)
+            })
+            .collect();
+        TrackCtl { bend: lane("pitchBend").map(|i| lanes[i].points.as_slice()), lanes, routes }
+    }
+
+    fn concerns(&self, ev: &NoteEvent) -> bool {
+        ev.expression.is_some() || self.bend.is_some() || !self.routes.is_empty()
+    }
+
+    /// Bend the voice and set its modulated parameters for one moment: `note_tick` ticks into the
+    /// note, `song_tick` into the piece. `lane_values` are the automated parameters at that moment:
+    /// the modulation is added to those instead of to the patch's values.
+    fn apply(&self, voice: &mut dyn Voice, ev: &NoteEvent, ctl: &SlotCtl, note_tick: f64, song_tick: f64, lane_values: &[(&str, f64)]) {
+        use agb_score::curve_at;
+        let x = ev.expression.as_ref();
+        let own = x.and_then(|x| curve_at(&x.bend, note_tick));
+        let detune = x.map_or(0.0, |x| x.detune_cents);
+        let track = self.bend.and_then(|l| curve_at(l, song_tick));
+        if own.is_some() || detune != 0.0 || track.is_some() {
+            voice.set_bend(own.unwrap_or(0.0) + detune / 100.0 + track.unwrap_or(0.0));
+        }
+        let lane = |i: &Option<usize>| i.and_then(|i| curve_at(&self.lanes[i].points, song_tick));
+        let value = |source: &ModSource| match source {
+            ModSource::Velocity => ev.velocity,
+            ModSource::Keytrack => (ev.pitch as f64 - 60.0) / 12.0,
+            ModSource::Pressure(l) => x.and_then(|x| curve_at(&x.pressure, note_tick)).or_else(|| lane(l)).unwrap_or(0.0),
+            ModSource::Timbre(l) => x.and_then(|x| curve_at(&x.timbre, note_tick)).or_else(|| lane(l)).unwrap_or(0.0),
+            ModSource::Lane(i) => lane(&Some(*i)).unwrap_or(0.0),
+            ModSource::Absent => 0.0,
+        };
+        for (i, (_, route)) in self.routes.iter().enumerate() {
+            // routes to one parameter add up: all of them are handled at the first
+            if self.routes[..i].iter().any(|(_, r)| r.param == route.param) {
+                continue;
+            }
+            let Some((base, lo, hi)) = ctl.bases[i] else { continue };
+            let mut v = lane_values.iter().find(|l| l.0 == route.param).map_or(base, |l| l.1);
+            for (source, r) in self.routes[i..].iter().filter(|(_, r)| r.param == route.param) {
+                v += r.amount * value(source);
+            }
+            if v.is_finite() {
+                let _ = voice.set_mod_param(&route.param, &ParamValue::Num(v.clamp(lo, hi)));
+            }
+        }
+    }
 }
 
 fn voice_seed(seed: u64, ev: &NoteEvent) -> u64 {
@@ -195,7 +300,30 @@ pub fn soft_limit(x: f32) -> f32 {
 
 /// Render to memory. Never mutates the project.
 pub fn render(p: &Project, req: &RenderRequest) -> Result<Rendered, AgbError> {
-    render_inner(p, req, None)
+    render_inner(p, req, None, false)
+}
+
+/// How much is played before the round of a loop that is kept, at least: what a round leaves
+/// ringing (releases, echoes, a room) must have built up to what it is after many rounds.
+const LOOP_LEAD_IN_SECONDS: f64 = 30.0;
+/// Length of the crossfade at the end of a looped track that does not repeat itself exactly.
+pub const LOOP_CROSSFADE_MS: u64 = 40;
+/// The most rounds played before the one that is kept.
+const LOOP_MAX_LEAD_IN_ROUNDS: u64 = 64;
+
+/// Render `[fromTick, toTick)` as a loop: the buffers are exactly as long as the window (no tail,
+/// `req.tail_ms` is ignored) and can be played end to end without a seam. The window is played
+/// round and round — at least once, and for at least [`LOOP_LEAD_IN_SECONDS`] — and then once more,
+/// which is what is returned: what rings on past the end of a round (releases, held notes, the
+/// tails of the effects) is heard at the start of the next. Every note sounds the same each time
+/// round, so the rounds are alike and nothing has to be faded or cut.
+///
+/// The exception: a sung track (`voice.chimera`) and a track played or processed by a plug-in do
+/// not repeat themselves exactly from one round to the next. The last [`LOOP_CROSSFADE_MS`] of
+/// such a track's stem are a crossfade into what came just before the round that is kept, which is
+/// what the start of the stem follows on from; they are listed in `RenderInfo::loop_crossfaded`.
+pub fn render_loop(p: &Project, req: &RenderRequest) -> Result<Rendered, AgbError> {
+    render_inner(p, req, None, true)
 }
 
 /// How long before the wanted part the rendering starts, so that what is still ringing when it
@@ -208,10 +336,10 @@ const RUN_IN_SECONDS: f64 = 7.0;
 /// [`RUN_IN_SECONDS`] before `keep_from`, or at the start of the earliest note still held then.
 /// The buffers begin at `Rendered::start_tick`.
 pub fn render_tail(p: &Project, req: &RenderRequest, keep_from: u64) -> Result<Rendered, AgbError> {
-    render_inner(p, req, Some(keep_from))
+    render_inner(p, req, Some(keep_from), false)
 }
 
-fn render_inner(p: &Project, req: &RenderRequest, keep_from: Option<u64>) -> Result<Rendered, AgbError> {
+fn render_inner(p: &Project, req: &RenderRequest, keep_from: Option<u64>, looped: bool) -> Result<Rendered, AgbError> {
     let mut sched = schedule(p, req.from_tick, req.to_tick)?;
     let sr = p.sample_rate;
     let tmap = agb_engine::state::tempo_map(p);
@@ -260,8 +388,12 @@ fn render_inner(p: &Project, req: &RenderRequest, keep_from: Option<u64>) -> Res
     };
     let base = to_sample(start_tick);
     let window = to_sample(req.to_tick) - base;
-    let tail = (req.tail_ms as u64 * sr as u64) / 1000;
-    let total = (window + tail) as usize;
+    // A loop: the window is played `rounds` times end to end and the last round is kept.
+    let rounds = if looped { 1 + ((LOOP_LEAD_IN_SECONDS * sr as f64 / window.max(1) as f64).ceil() as u64).clamp(1, LOOP_MAX_LEAD_IN_ROUNDS) } else { 1 };
+    let tail = if looped { 0 } else { (req.tail_ms as u64 * sr as u64) / 1000 };
+    let total = (window * rounds + tail) as usize;
+    // Sample of the piece at sample `a` of the buffers: in a loop the piece comes round again.
+    let song_sample = |a: u64| if looped { base + a % window.max(1) } else { base + a };
 
     let n_stems = sched.track_order.len();
     let mut stems: Vec<Vec<f32>> = vec![vec![0.0; total]; n_stems];
@@ -296,7 +428,7 @@ fn render_inner(p: &Project, req: &RenderRequest, keep_from: Option<u64>) -> Res
                     }
                 }
                 plugins::render_fx(&track.id, i, &spec, stem, base, sr, tmap.bpm_at(start_tick))?;
-            } else if let Some(mut fx) = agb_dsp::fx::build(f, sr as f64) {
+            } else if let Some(mut fx) = agb_dsp::fx::build_in(f, sr as f64, agb_dsp::fx::Context { bpm: tmap.bpm_at(start_tick), loop_samples: looped.then_some(window) }) {
                 fx.process(stem);
             }
         }
@@ -307,11 +439,14 @@ fn render_inner(p: &Project, req: &RenderRequest, keep_from: Option<u64>) -> Res
     };
     // Which stems have been through their effects.
     let mut finished = vec![false; n_stems];
+    let ctls: Vec<TrackCtl> = sched.track_order.iter().map(|id| head.track(id).map(TrackCtl::new).unwrap_or_default()).collect();
 
     if !p.panic.active {
         // A render of the whole releases what is still held at `toTick`; a bar of a piece being
         // played leaves it held for the next bar.
-        let whole = keep_from.is_none() || req.tail_ms > 0;
+        // (`whole`: notes end with the window; `resumable`: the singers and plug-ins are kept for the next bar)
+        let resumable = keep_from.is_some() && req.tail_ms == 0;
+        let whole = !resumable && !looped;
         let end_sample = to_sample(req.to_tick);
         let keep = keep_from.map(|k| to_sample(k.max(req.from_tick)));
 
@@ -320,12 +455,12 @@ fn render_inner(p: &Project, req: &RenderRequest, keep_from: Option<u64>) -> Res
         // threads (the web player) they are rendered here too, after the others.
         let mut songs: Vec<(usize, Vec<voices::Note>)> = vec![];
         for (k, id) in sched.track_order.iter().enumerate() {
-            let mut lines: Vec<voices::Note> = sung
-                .iter()
-                .filter(|n| n.0 == k)
-                .map(|(_, on, off, pitch, amp, lyric, spec)| voices::Note {
-                    on: *on,
-                    off: (if whole { (*off).min(end_sample) } else { *off }).max(on + 1),
+            let mut lines: Vec<voices::Note> = (0..rounds)
+                .flat_map(|round| sung.iter().map(move |n| (round * window, n)))
+                .filter(|(_, n)| n.0 == k)
+                .map(|(shift, (_, on, off, pitch, amp, lyric, spec))| voices::Note {
+                    on: *on + shift,
+                    off: (if whole { (*off).min(end_sample) } else { *off }).max(on + 1) + shift,
                     pitch: *pitch,
                     amp: *amp,
                     lyric: lyric.as_deref(),
@@ -340,7 +475,7 @@ fn render_inner(p: &Project, req: &RenderRequest, keep_from: Option<u64>) -> Res
         let order = &sched.track_order;
         let sing = move |k: usize, lines: &[voices::Note]| -> Result<Vec<f32>, AgbError> {
             let mut stem = vec![0f32; total];
-            voices::render_track(&order[k], lines, &mut stem, base, keep, !whole, sr)?;
+            voices::render_track(&order[k], lines, &mut stem, base, keep, resumable, sr)?;
             Ok(stem)
         };
 
@@ -354,19 +489,23 @@ fn render_inner(p: &Project, req: &RenderRequest, keep_from: Option<u64>) -> Res
                 })
                 .collect();
 
-            // Actions: (sample, kind 0=off 1=cut 2=on, note_id/track, event index)
-            let mut actions: Vec<(u64, u8, u64, usize)> = Vec::with_capacity(sched.events.len() * 2);
-            for (i, ev) in sched.events.iter().enumerate() {
-                if matches!(ev.params, EngineParams::Plugin(_) | EngineParams::Voice(_)) {
-                    continue; // played by a plug-in or sung, below
+            // Actions: (sample, kind 0=off 1=cut 2=on, note_id/track, event index, round of a loop)
+            let mut actions: Vec<(u64, u8, u64, usize, u64)> = Vec::with_capacity(sched.events.len() * 2);
+            for round in 0..rounds {
+                let shift = round * window;
+                for (i, ev) in sched.events.iter().enumerate() {
+                    if matches!(ev.params, EngineParams::Plugin(_) | EngineParams::Voice(_)) {
+                        continue; // played by a plug-in or sung, below
+                    }
+                    let on = to_sample(ev.tick) - base + shift;
+                    // In a loop a note held past the end goes on into the next round.
+                    let off = to_sample(if looped { ev.off_tick } else { ev.off_tick.min(req.to_tick) }) - base + shift;
+                    actions.push((on, 2, ev.note_id, i, round));
+                    actions.push((off.max(on), 0, ev.note_id, i, round));
                 }
-                let on = to_sample(ev.tick) - base;
-                let off = to_sample(ev.off_tick.min(req.to_tick)) - base;
-                actions.push((on, 2, ev.note_id, i));
-                actions.push((off.max(on), 0, ev.note_id, i));
-            }
-            for c in &sched.cuts {
-                actions.push((to_sample(c.tick) - base, 1, c.track_index as u64, usize::MAX));
+                for c in &sched.cuts {
+                    actions.push((to_sample(c.tick) - base + shift, 1, c.track_index as u64, usize::MAX, round));
+                }
             }
             actions.sort_unstable();
 
@@ -395,11 +534,38 @@ fn render_inner(p: &Project, req: &RenderRequest, keep_from: Option<u64>) -> Res
                 }
             };
 
+            // Bends and modulation: evaluated every 64 samples, like the automation.
+            let events = &sched.events;
+            let apply_ctls = |pool: &mut Vec<Slot>, a: u64| {
+                let song_tick = tmap.sample_to_tick(song_sample(a) as f64);
+                for s in pool.iter_mut() {
+                    let Some(ctl) = &s.ctl else { continue };
+                    let ev = &events[ctl.event];
+                    // a note of an earlier round of a loop is further into itself than into the piece
+                    let note_tick = tmap.sample_to_tick((base + a - s.pass * window) as f64) - ev.tick as f64;
+                    let values = if lanes.is_empty() { vec![] } else { lane_values(song_sample(a), s.stem) };
+                    ctls[s.stem].apply(&mut *s.voice, ev, ctl, note_tick.max(0.0), song_tick, &values);
+                }
+            };
+
             let mut pool: Vec<Slot> = Vec::with_capacity(MAX_VOICES);
             let mut pos = 0usize;
             let run = |pool: &mut Vec<Slot>, stems: &mut Vec<Vec<f32>>, from: usize, to: usize| {
                 if to > from {
-                    if lanes.is_empty() {
+                    if pool.iter().any(|s| s.ctl.is_some()) {
+                        let mut a = from;
+                        while a < to {
+                            let b = (a + 64).min(to);
+                            if !lanes.is_empty() {
+                                apply_lanes(pool, song_sample(a as u64));
+                            }
+                            apply_ctls(pool, a as u64);
+                            for s in pool.iter_mut() {
+                                s.voice.render(&mut stems[s.stem][a..b]);
+                            }
+                            a = b;
+                        }
+                    } else if lanes.is_empty() {
                         for s in pool.iter_mut() {
                             s.voice.render(&mut stems[s.stem][from..to]);
                         }
@@ -407,7 +573,7 @@ fn render_inner(p: &Project, req: &RenderRequest, keep_from: Option<u64>) -> Res
                         let mut a = from;
                         while a < to {
                             let b = (a + 64).min(to);
-                            apply_lanes(pool, base + a as u64);
+                            apply_lanes(pool, song_sample(a as u64));
                             for s in pool.iter_mut() {
                                 s.voice.render(&mut stems[s.stem][a..b]);
                             }
@@ -417,14 +583,14 @@ fn render_inner(p: &Project, req: &RenderRequest, keep_from: Option<u64>) -> Res
                 }
                 pool.retain(|s| s.voice.is_active());
             };
-            for &(sample, kind, id, ei) in &actions {
+            for &(sample, kind, id, ei, round) in &actions {
                 let at = (sample as usize).min(total);
                 run(&mut pool, &mut stems, pos, at);
                 pos = pos.max(at);
                 match kind {
                     0 => {
                         let ev = &sched.events[ei];
-                        if let Some(s) = pool.iter_mut().find(|s| s.note_id == id) {
+                        if let Some(s) = pool.iter_mut().find(|s| s.note_id == id && s.pass == round) {
                             s.voice.note_off(ev.pitch, ev.off_tick);
                         }
                     }
@@ -437,8 +603,15 @@ fn render_inner(p: &Project, req: &RenderRequest, keep_from: Option<u64>) -> Res
                             stolen += 1;
                         }
                         let mut v = ev.params.make_voice(sr, voice_seed(req.seed, ev));
-                        for (path, val) in lane_values(base + sample, ev.track_index) {
-                            let _ = v.set_param(path, &ParamValue::Num(val));
+                        let values = lane_values(song_sample(sample), ev.track_index);
+                        for (path, val) in &values {
+                            let _ = v.set_param(path, &ParamValue::Num(*val));
+                        }
+                        let tc = &ctls[ev.track_index];
+                        let ctl = tc.concerns(ev).then(|| SlotCtl { event: ei, bases: tc.routes.iter().map(|(_, r)| ev.params.get_num(&r.param)).collect() });
+                        if let Some(ctl) = &ctl {
+                            // where the note starts: its bend, and what the matrix makes of its velocity and key
+                            tc.apply(&mut *v, ev, ctl, 0.0, tmap.sample_to_tick(song_sample(sample) as f64), &values);
                         }
                         v.set_velocity(ev.velocity as f32);
                         v.note_on(ev.pitch, ev.amp as f32, ev.tick);
@@ -446,7 +619,7 @@ fn render_inner(p: &Project, req: &RenderRequest, keep_from: Option<u64>) -> Res
                             let g = v.choke_group();
                             pool.retain(|s| !(s.stem == ev.track_index && s.voice.choke_group() == g));
                         }
-                        pool.push(Slot { voice: v, note_id: id, stem: ev.track_index, pitch: ev.pitch, start: sample });
+                        pool.push(Slot { voice: v, note_id: id, stem: ev.track_index, pitch: ev.pitch, start: sample, pass: round, ctl });
                         max_conc = max_conc.max(pool.len());
                     }
                 }
@@ -455,7 +628,7 @@ fn render_inner(p: &Project, req: &RenderRequest, keep_from: Option<u64>) -> Res
 
             // Tracks played by plug-ins.
             let mut notes: Vec<Vec<plugins::Note>> = (0..n_stems).map(|_| vec![]).collect();
-            for ev in &sched.events {
+            for (shift, ev) in (0..rounds).flat_map(|round| sched.events.iter().map(move |ev| (round * window, ev))) {
                 let EngineParams::Plugin(spec) = &ev.params else { continue };
                 let on = to_sample(ev.tick);
                 let mut off = to_sample(ev.off_tick);
@@ -466,12 +639,12 @@ fn render_inner(p: &Project, req: &RenderRequest, keep_from: Option<u64>) -> Res
                     off = off.min(end_sample);
                 }
                 let gain = if ev.velocity > 0.0 { (ev.amp / ev.velocity) as f32 } else { 1.0 };
-                notes[ev.track_index].push(plugins::Note { on, off: off.max(on + 1), pitch: ev.pitch, velocity: ev.velocity as f32, gain, spec });
+                notes[ev.track_index].push(plugins::Note { on: on + shift, off: off.max(on + 1) + shift, pitch: ev.pitch, velocity: ev.velocity as f32, gain, spec });
             }
             for (k, stem) in stems.iter_mut().enumerate() {
                 let id = &sched.track_order[k];
                 if !notes[k].is_empty() || plugins::has_track(id) {
-                    plugins::render_track(id, &notes[k], stem, base, keep, !whole, sr, tmap.bpm_at(start_tick))?;
+                    plugins::render_track(id, &notes[k], stem, base, keep, resumable, sr, tmap.bpm_at(start_tick))?;
                 }
             }
 
@@ -509,6 +682,32 @@ fn render_inner(p: &Project, req: &RenderRequest, keep_from: Option<u64>) -> Res
             effects(k, stem)?;
         }
     }
+
+    // A loop: the last round is the loop.
+    let mut loop_crossfaded = vec![];
+    if looped {
+        let start = (window * (rounds - 1)) as usize;
+        let fade = ((LOOP_CROSSFADE_MS * sr as u64 / 1000) as usize).min(window as usize / 2);
+        for (k, stem) in stems.iter_mut().enumerate() {
+            let id = &sched.track_order[k];
+            let by_plugin = |kind: Option<&str>| kind == Some(agb_dsp::plugin::ENGINE_ID) || kind == Some(agb_plugin::web::ENGINE_ID);
+            let free_running = sched.events.iter().any(|e| e.track_index == k && matches!(e.params, EngineParams::Plugin(_) | EngineParams::Voice(_)))
+                || head.track(id).is_some_and(|t| {
+                    t.fx.iter().any(|f| f.get("bypass").and_then(|b| b.as_bool()) != Some(true) && by_plugin(f.get("type").and_then(|t| t.as_str())))
+                });
+            if free_running && !p.panic.active && fade > 0 {
+                // The end of the round before is what the start of this one follows on from.
+                for i in 0..fade {
+                    let w = (i + 1) as f32 / (fade + 1) as f32;
+                    let (here, before) = (start + window as usize - fade + i, start - fade + i);
+                    stem[here] = stem[here] * (1.0 - w) + stem[before] * w;
+                }
+                loop_crossfaded.push(id.clone());
+            }
+            stem.drain(..start);
+        }
+    }
+    let total = stems.first().map_or(total - (window * (rounds - 1)) as usize, |s| s.len());
 
     // Master: gain, then hard limit at 0 dBFS.
     let master = agb_dsp::detmath::db_to_gain(p.master_gain_db) as f32;
@@ -561,7 +760,7 @@ fn render_inner(p: &Project, req: &RenderRequest, keep_from: Option<u64>) -> Res
         seed: req.seed,
         from_tick: req.from_tick,
         to_tick: req.to_tick,
-        tail_ms: req.tail_ms,
+        tail_ms: if looped { 0 } else { req.tail_ms },
         tempo_bpm: p.tempo_bpm,
         ppqn: p.ppqn,
         steps_per_quarter: p.steps_per_quarter,
@@ -572,6 +771,8 @@ fn render_inner(p: &Project, req: &RenderRequest, keep_from: Option<u64>) -> Res
         master_gain_db: p.master_gain_db,
         steal_policy: p.steal_policy,
         panic_active: p.panic.active,
+        looped,
+        loop_crossfaded,
     };
     let mut sched = sched;
     if p.panic.active {
@@ -653,8 +854,20 @@ pub fn render_to_dir(
     out_dir: &Path,
     mix_name: &str,
 ) -> Result<serde_json::Value, AgbError> {
-    let r = render(p, req)?;
-    let enc = encode(&r, mix_name);
+    write_rendered(&render(p, req)?, req, out_dir, mix_name)
+}
+
+/// [`render_to_dir`] of a loop ([`render_loop`]).
+pub fn render_loop_to_dir(p: &Project, req: &RenderRequest, out_dir: &Path, mix_name: &str) -> Result<serde_json::Value, AgbError> {
+    let r = render_loop(p, req)?;
+    let mut v = write_rendered(&r, req, out_dir, mix_name)?;
+    v["loop"] = json!(true);
+    v["loopCrossfaded"] = serde_json::to_value(&r.info.loop_crossfaded).unwrap_or_default();
+    Ok(v)
+}
+
+fn write_rendered(r: &Rendered, req: &RenderRequest, out_dir: &Path, mix_name: &str) -> Result<serde_json::Value, AgbError> {
+    let enc = encode(r, mix_name);
     std::fs::create_dir_all(out_dir).map_err(AgbError::io)?;
     let mut written = vec![];
     for (rel, bytes) in &enc.files {

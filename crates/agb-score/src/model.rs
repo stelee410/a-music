@@ -218,6 +218,74 @@ pub struct Track {
     /// Extension: follow the project transposition. Default: every engine except `drum.*`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transposable: Option<bool>,
+    /// Extension: the patch's modulation matrix (FORMAT.md §8.1).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modulation: Vec<ModRoute>,
+    /// Extension: track-wide controller lanes at absolute ticks (FORMAT.md §7.4).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub controllers: Vec<ControllerLane>,
+}
+
+/// One route of a modulation matrix: `source` moves `param` by `amount` (in the parameter's own
+/// unit) when the source is at 1.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModRoute {
+    /// `velocity`, `keytrack`, `pressure`, `timbre`, `aftertouch`, `pitchBend` or `cc<number>`
+    /// (`modWheel` is written `cc1`, `expression` `cc11`, `sustain` `cc64`).
+    pub source: String,
+    pub param: String,
+    pub amount: f64,
+}
+
+/// A controller of a whole track over time.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ControllerLane {
+    /// `pitchBend` (semitones), `aftertouch` or `cc<number>` (0…1).
+    pub controller: String,
+    /// `[tick, value]`, by tick; straight lines between the points.
+    pub points: Vec<(u64, f64)>,
+}
+
+/// What one note does while it sounds (FORMAT.md §7.4). The ticks of the curves count from the
+/// start of the note.
+#[derive(Serialize, Deserialize, JsonSchema, Clone, Debug, PartialEq, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NoteExpression {
+    /// Semitones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bend: Vec<(u64, f64)>,
+    /// 0…1
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pressure: Vec<(u64, f64)>,
+    /// 0…1
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timbre: Vec<(u64, f64)>,
+    /// A fixed detuning of the note, in cents.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub detune_cents: f64,
+}
+
+fn is_zero_f64(x: &f64) -> bool {
+    *x == 0.0
+}
+
+/// The value of a curve of `[tick, value]` points at `tick`: straight lines between the points,
+/// the first value before the first point and the last value after the last. `None` when the curve
+/// has no points.
+pub fn curve_at(points: &[(u64, f64)], tick: f64) -> Option<f64> {
+    let (first, last) = (points.first()?, points.last()?);
+    if tick <= first.0 as f64 {
+        return Some(first.1);
+    }
+    if tick >= last.0 as f64 {
+        return Some(last.1);
+    }
+    let i = points.partition_point(|p| p.0 as f64 <= tick); // the first point after `tick`
+    let (a, b) = (points[i - 1], points[i]);
+    let span = b.0 as f64 - a.0 as f64;
+    Some(if span <= 0.0 { b.1 } else { a.1 + (b.1 - a.1) * (tick - a.0 as f64) / span })
 }
 
 impl Track {
@@ -240,6 +308,8 @@ impl Track {
             fx: vec![],
             params: BTreeMap::new(),
             transposable: None,
+            modulation: vec![],
+            controllers: vec![],
         }
     }
 }
@@ -296,6 +366,9 @@ pub struct Note {
     /// `+` for the next syllable of the word before, `-` to carry the vowel on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lyric: Option<String>,
+    /// Bend, pressure, timbre and detuning of this note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression: Option<NoteExpression>,
 }
 
 /// §7.4
@@ -311,4 +384,23 @@ pub struct Scene {
     /// trackId → presetId override, effective from the launch tick.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub track_patches: BTreeMap<String, String>,
+}
+
+#[cfg(test)]
+mod curve_tests {
+    use super::curve_at;
+
+    #[test]
+    fn curves_are_straight_lines_held_at_both_ends() {
+        let c = [(100, 1.0), (200, 3.0), (200, 5.0), (400, 4.0)];
+        assert_eq!(curve_at(&[], 10.0), None);
+        assert_eq!(curve_at(&c, 0.0), Some(1.0));
+        assert_eq!(curve_at(&c, 100.0), Some(1.0));
+        assert_eq!(curve_at(&c, 150.0), Some(2.0));
+        assert_eq!(curve_at(&c, 199.0), Some(2.98));
+        assert_eq!(curve_at(&c, 200.0), Some(5.0), "two points at one tick: a jump");
+        assert_eq!(curve_at(&c, 300.0), Some(4.5));
+        assert_eq!(curve_at(&c, 1e9), Some(4.0));
+        assert_eq!(curve_at(&[(50, 0.25)], 7.0), Some(0.25));
+    }
 }

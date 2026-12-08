@@ -78,6 +78,25 @@ pub trait Voice {
     /// also carries the track's and the layer's gain; an engine that chooses between samples by how
     /// hard the note is played needs the velocity itself.
     fn set_velocity(&mut self, _velocity: f32) {}
+    /// Bend the pitch of the note by `semitones` from now on (FORMAT.md §7.4), also before
+    /// `note_on`. Engines without a pitch to bend ignore it; see [`bends`].
+    fn set_bend(&mut self, _semitones: f64) {}
+    /// A parameter moved by the modulation matrix while the note sounds. Like `set_param`, except
+    /// that engines listed by [`modulates_live`] also follow a `gainDb` that changes mid-note.
+    fn set_mod_param(&mut self, path: &str, value: &ParamValue) -> Result<(), String> {
+        self.set_param(path, value)
+    }
+}
+
+/// Whether the voices of `engine_id` follow [`Voice::set_bend`].
+pub fn bends(engine_id: &str) -> bool {
+    matches!(engine_id, "synth.waveform" | "synth.subtractive" | "synth.moogish" | "synth.fm" | "synth.modal" | "sampler.multi")
+}
+
+/// Whether a parameter of `engine_id` that changes while a note sounds is heard at once. The other
+/// engines read their parameters when the note starts.
+pub fn modulates_live(engine_id: &str) -> bool {
+    matches!(engine_id, "synth.waveform" | "synth.subtractive" | "synth.moogish")
 }
 
 /// Resolved parameters of any available engine.
@@ -137,6 +156,33 @@ impl EngineParams {
             EngineParams::Plugin(p) => p.set(path, v),
             EngineParams::Voice(p) => p.set(path, v),
         }
+    }
+
+    /// The value of a numeric parameter, with its range.
+    pub fn get_num(&self, path: &str) -> Option<(f64, f64, f64)> {
+        let n = match self {
+            EngineParams::Waveform(p) => {
+                let v = match path {
+                    "osc.pulseWidth" => p.pulse_width,
+                    "amp.attackMs" => p.attack_ms,
+                    "amp.decayMs" => p.decay_ms,
+                    "amp.sustain" => p.sustain,
+                    "amp.releaseMs" => p.release_ms,
+                    "gainDb" => p.gain_db,
+                    _ => return None,
+                };
+                let m = waveform::describe_params().into_iter().find(|m| m.path == path)?;
+                return Some((v, m.min?, m.max?));
+            }
+            EngineParams::Subtractive(p) => &p.n,
+            EngineParams::Drum808(p) => &p.n,
+            EngineParams::Modal(p) => &p.n,
+            EngineParams::Fm(p) => &p.n,
+            EngineParams::Sampler(p) => &p.n,
+            EngineParams::Plugin(_) | EngineParams::Voice(_) => return None,
+        };
+        let i = n.index(path)?;
+        Some((n.v[i], n.table[i].2, n.table[i].3))
     }
 
     /// Engine defaults overlaid by each map in order.
@@ -256,6 +302,103 @@ mod engine_tests {
         assert!(is_numeric_param("synth.subtractive", "filter.cutoffHz"));
         assert!(!is_numeric_param("synth.subtractive", "osc.wave"));
         assert!(is_numeric_param("drum.analog808style", "bd.decayMs"));
+    }
+
+    /// The fundamental of a steady tone: the lag at which it is most like itself.
+    fn fundamental(b: &[f32]) -> f64 {
+        let (lo, hi) = (48000 / 2000, 48000 / 60);
+        let ac: Vec<f64> = (0..=hi + 1).map(|lag| b[..b.len() - hi - 1].iter().zip(&b[lag..]).map(|(x, y)| (*x * *y) as f64).sum()).collect();
+        let top = ac[lo..=hi].iter().cloned().fold(f64::MIN, f64::max);
+        let lag = (lo + 1..hi).find(|&l| ac[l] > 0.95 * top && ac[l] >= ac[l - 1] && ac[l] >= ac[l + 1]).unwrap();
+        let (x, y, z) = (ac[lag - 1], ac[lag], ac[lag + 1]);
+        48000.0 / (lag as f64 + 0.5 * (x - z) / (x - 2.0 * y + z))
+    }
+
+    /// FORMAT.md §7.4: a bend moves the pitch of every pitched engine by its semitones, before the
+    /// note starts and while it sounds; the drums have no pitch to bend.
+    #[test]
+    fn a_bend_moves_the_pitch() {
+        for engine in ["synth.waveform", "synth.subtractive", "synth.moogish", "synth.fm", "synth.modal"] {
+            assert!(bends(engine));
+            let mut p = EngineParams::defaults(engine).unwrap();
+            if engine == "synth.modal" {
+                p.set("model", &ParamValue::Str("fork".into())).unwrap();
+            }
+            let tone = |before: f64, during: f64| {
+                let mut v = p.make_voice(48000, 3);
+                v.set_bend(before);
+                v.note_on(57, 0.9, 0); // 220 Hz
+                let mut b = vec![0.0f32; 24000];
+                v.render(&mut b[..12000]);
+                v.set_bend(during);
+                v.render(&mut b[12000..]);
+                (fundamental(&b[2400..12000]), fundamental(&b[14400..]))
+            };
+            let semitones = |hz: f64| 12.0 * (hz / 220.0).log2();
+            let (a, b) = tone(0.0, 2.0);
+            assert!(semitones(a).abs() < 0.03 && (semitones(b) - 2.0).abs() < 0.03, "{engine}: {a} Hz then {b} Hz");
+            let (a, b) = tone(-5.0, 0.5);
+            assert!((semitones(a) + 5.0).abs() < 0.03 && (semitones(b) - 0.5).abs() < 0.03, "{engine}: {a} Hz then {b} Hz");
+        }
+        assert!(!bends("drum.analog808style"));
+        let p = EngineParams::defaults("drum.analog808style").unwrap();
+        let hit = |bend: f64| {
+            let mut v = p.make_voice(48000, 3);
+            v.set_bend(bend);
+            v.note_on(36, 0.9, 0);
+            let mut b = vec![0.0f32; 4800];
+            v.render(&mut b);
+            b
+        };
+        assert_eq!(hit(0.0), hit(7.0));
+    }
+
+    /// A voice that is not bent or modulated is the voice it was before there were bends.
+    #[test]
+    fn no_bend_changes_nothing() {
+        for engine in ["synth.waveform", "synth.subtractive", "synth.moogish", "synth.fm", "synth.modal"] {
+            let p = EngineParams::defaults(engine).unwrap();
+            let play = |touch: bool| {
+                let mut v = p.make_voice(48000, 3);
+                if touch {
+                    v.set_bend(0.0);
+                }
+                v.note_on(64, 0.8, 0);
+                let mut b = vec![0.0f32; 9600];
+                v.render(&mut b);
+                b
+            };
+            assert_eq!(play(false), play(true), "{engine}");
+        }
+    }
+
+    /// The modulation matrix can move `gainDb` while a note sounds on the engines that follow their
+    /// parameters live; plain `set_param` (automation) keeps meaning "from the next note on".
+    #[test]
+    fn modulated_gain_is_followed_while_a_note_sounds() {
+        for engine in ["synth.waveform", "synth.subtractive", "synth.moogish"] {
+            assert!(modulates_live(engine));
+            let mut p = EngineParams::defaults(engine).unwrap();
+            p.set("amp.sustain", &ParamValue::Num(1.0)).unwrap();
+            p.set("amp.decayMs", &ParamValue::Num(0.0)).unwrap();
+            let (base, lo, hi) = p.get_num("gainDb").unwrap();
+            assert!(lo < base && base < hi);
+            let levels = |modulated: bool| {
+                let mut v = p.make_voice(48000, 3);
+                v.note_on(57, 0.9, 0);
+                let mut b = vec![0.0f32; 19200];
+                v.render(&mut b[..9600]);
+                let quieter = ParamValue::Num(base - 20.0);
+                if modulated { v.set_mod_param("gainDb", &quieter) } else { v.set_param("gainDb", &quieter) }.unwrap();
+                v.render(&mut b[9600..]);
+                let rms = |x: &[f32]| (x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / x.len() as f64).sqrt();
+                20.0 * (rms(&b[14400..]) / rms(&b[4800..9600])).log10()
+            };
+            assert!((levels(true) + 20.0).abs() < 0.5, "{engine}: {} dB", levels(true));
+            assert!(levels(false).abs() < 0.5, "{engine}: {} dB", levels(false));
+        }
+        assert!(!modulates_live("synth.fm"));
+        assert_eq!(EngineParams::defaults("synth.fm").unwrap().get_num("nope"), None);
     }
 
     #[test]

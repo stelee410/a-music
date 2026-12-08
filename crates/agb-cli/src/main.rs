@@ -375,6 +375,11 @@ enum SongCmd {
         tail_ms: Option<u32>,
         #[arg(long, value_enum, default_value = "pcm16")]
         format: Format,
+        /// Render a seamless loop: the mix and every stem are exactly the song's length (no tail),
+        /// and what rings past the end (releases, held notes, echoes, reverb) is heard at the start,
+        /// as if the song had already been playing round and round
+        #[arg(long = "loop")]
+        looped: bool,
     },
 }
 
@@ -506,7 +511,7 @@ fn run(cli: Cli) -> CmdResult {
             SongCmd::Export { project, out, title } => song_export(&project, &out, title.as_deref()),
             SongCmd::Web { path, out, instruments, scene, lyric_lines } => agb_cli::song_web(&path, &agb_cli::SongWebArgs { out, instruments, scene, lyric_lines }),
             SongCmd::Play { .. } => unreachable!("handled in main"),
-            SongCmd::Render { path, out_dir, transpose, bpm, from_tick, to_tick, seed, stems, tail_ms, format } => {
+            SongCmd::Render { path, out_dir, transpose, bpm, from_tick, to_tick, seed, stems, tail_ms, format, looped } => {
                 song_render(
                     &path,
                     &SongRenderArgs {
@@ -522,6 +527,7 @@ fn run(cli: Cli) -> CmdResult {
                             Format::Pcm16 => SampleFormat::Pcm16,
                             Format::F32 => SampleFormat::F32,
                         },
+                        looped,
                     },
                 )
             }
